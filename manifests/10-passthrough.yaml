@@ -1,0 +1,101 @@
+# Second way in: the gateway does NOT terminate TLS. It reads the server name
+# (SNI), and passes the still-encrypted stream on; the broker terminates TLS on
+# its own listener (61617). Everything else is the same: gateway in its own
+# namespace, a VirtualService route, mesh mTLS between gateway and sidecar.
+#
+# Why: when the broker side closes first, a gateway that terminates TLS can only
+# send a TLS close notice, which Java clients on TLS 1.3 ignore. With
+# passthrough the gateway's client side is plain TCP, so it sends a real TCP
+# close.
+#
+# Needs, not in this file:
+#   - the broker listener itself: in manifests/03-broker.yaml add the acceptor
+#       {name: tls, port: 61617, protocols: all, sslEnabled: true, sslSecret: tls-ptls, expose: false}
+#   - Secret tls-ptls (amq-mesh): the broker's certificate and key in PEM
+#       oc create secret tls tls-ptls -n amq-mesh --cert=broker-cert.pem --key=broker.key
+#   - ConfigMap broker-cert (amq-client): broker-cert.pem, for the client to trust
+apiVersion: v1
+kind: Service
+metadata:
+  name: broker-tls
+  namespace: amq-mesh
+spec:
+  selector: {ActiveMQArtemis: broker}
+  ports:
+    - {name: tcp-tls, port: 61617, targetPort: 61617, appProtocol: tcp}
+---
+apiVersion: networking.istio.io/v1
+kind: DestinationRule
+metadata:
+  name: broker-tls
+  namespace: amq-mesh
+spec:
+  host: broker-tls.amq-mesh.svc.cluster.local
+  trafficPolicy:
+    tls: {mode: ISTIO_MUTUAL}
+    connectionPool: {tcp: {connectTimeout: 10s, tcpKeepalive: {time: 60s, interval: 20s, probes: 3}}}
+---
+apiVersion: networking.istio.io/v1
+kind: Gateway
+metadata:
+  name: amq-gateway-passthrough
+  namespace: mesh-ingress
+spec:
+  selector: {istio: amq-gateway}
+  servers:
+    - port: {number: 8443, name: tls-amq-pt, protocol: TLS}
+      hosts: [amq-pt.apps.example.com]
+      tls: {mode: PASSTHROUGH}
+---
+apiVersion: networking.istio.io/v1
+kind: VirtualService
+metadata:
+  name: broker-passthrough
+  namespace: amq-mesh
+spec:
+  hosts: [amq-pt.apps.example.com]
+  gateways: [mesh-ingress/amq-gateway-passthrough]
+  tls:
+    - match: [{port: 8443, sniHosts: [amq-pt.apps.example.com]}]
+      route: [{destination: {host: broker-tls.amq-mesh.svc.cluster.local, port: {number: 61617}}}]
+---
+apiVersion: route.openshift.io/v1
+kind: Route
+metadata:
+  name: amq-pt
+  namespace: mesh-ingress
+spec:
+  host: amq-pt.apps.example.com
+  to: {kind: Service, name: amq-gateway}
+  port: {targetPort: tls-amq}
+  tls: {termination: passthrough}
+---
+# A consumer with heartbeats off, on the passthrough way in. No JVM option.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: silent-passthrough
+  namespace: amq-client
+spec:
+  replicas: 1
+  selector: {matchLabels: {app: silent-passthrough}}
+  template:
+    metadata: {labels: {app: silent-passthrough}}
+    spec:
+      containers:
+        - name: client
+          image: registry.redhat.io/amq7/amq-broker-rhel9@sha256:4899f58fa1026c258fccb0f23cbc9d8394cae46f309848726ee314190de16257
+          envFrom: [{secretRef: {name: broker-credentials}}]
+          command: ["/bin/bash", "-c"]
+          args:
+            - |
+              URL='tcp://amq-pt.apps.example.com:443?sslEnabled=true&sniHost=amq-pt.apps.example.com&trustStoreType=PEM&trustStorePath=/certs/broker-cert.pem&verifyHost=true&clientFailureCheckPeriod=-1&connectionTTL=-1'
+              while true; do
+                echo "$(date -u +%FT%T.%3NZ) CONNECT (silent-passthrough)"
+                /opt/amq/bin/artemis consumer --silent --protocol CORE --url "$URL" --user "$AMQ_USER" --password "$AMQ_PASSWORD" --destination queue://silent-passthrough --message-count 1 --receive-timeout 86400000 2>&1 | grep -v -i password | tail -3
+                echo "$(date -u +%FT%T.%3NZ) CONNECTION ENDED (silent-passthrough)"
+                sleep 2
+              done
+          volumeMounts: [{name: certs, mountPath: /certs}]
+          resources: {requests: {cpu: 50m, memory: 256Mi}, limits: {memory: 512Mi}}
+      volumes: [{name: certs, configMap: {name: broker-cert}}]

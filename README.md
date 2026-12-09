@@ -25,12 +25,14 @@ It works, with the same objects an HTTP app uses. Four things are different:
    address: every client appears as `127.0.0.6`.
 4. **Anything outside the mesh that talks to the broker needs an exception.**
    Here that was the AMQ operator on the management port.
-5. **Clients must keep heartbeats on.** When the broker's side of a
-   connection closes first, the gateway does not hang up on the client. It
-   sends a TLS-level close notice that Java clients ignore by default, and the
-   client finds out only when its own traffic or heartbeats fail. After a
-   broker crash that took 50 to 120 s, with the broker itself back in about
-   20 s. See "When the broker side closes first".
+5. **Clients must keep heartbeats on, and the gateway needs one of two
+   changes.** When the broker's side of a connection closes first, a gateway
+   that terminates TLS does not hang up on the client. It sends a TLS-level
+   close notice that Java clients on TLS 1.3 ignore, and the client finds out
+   only when its own traffic or heartbeats fail. After a broker crash that
+   took 50 to 120 s, with the broker itself back in about 20 s. Capping the
+   gateway at TLS 1.2, or passing TLS through to the broker, brings it under
+   a second with no client change. See "Making the gateway hang up".
 
 ## How one connection travels
 
@@ -217,6 +219,82 @@ times as above. Time from the kill to the client noticing:
 drops that client, so both sides get the shorter limit. That is from the
 Artemis documentation, not measured here.
 
+## Making the gateway hang up (mesh-side fix, supported settings only)
+
+Tested 2026-12-09 by crashing the broker (`kill -9` of its Java process) with
+clients on their default settings and no JVM option.
+
+The proxy cannot simply be told to close. Envoy 1.39 (in Service Mesh 3.5.1)
+has no tcp_proxy option or runtime flag for it; the behaviour is by design
+since 2018, and the upstream change that would add an option
+(envoyproxy/envoy pull request 49708) is open and unreleased. Changing proxy
+internals would need an EnvoyFilter, which Red Hat does not support. Two
+settings that are supported both work:
+
+| Way in | Core, heartbeats off | Core, default heartbeats | AMQP producer |
+|---|---|---|---|
+| Gateway terminates TLS, TLS 1.3 (as first built) | never | 78 to 118 s | 48 to 59 s |
+| **A.** Gateway terminates TLS, capped at TLS 1.2 | 0.5 s, 0.5 s | 0.5 s, 0.4 s | 4 s, 6 s |
+| **B.** Gateway passes TLS through, broker terminates it (TLS 1.3) | 0.5 s | not run | not run |
+
+Times are from the kill to the client's connection ending. A was run twice,
+B once.
+
+**A. Cap the gateway's listener at TLS 1.2.** One line on the Gateway object:
+`tls.maxProtocolVersion: TLSV1_2` (`manifests/05-gateway.yaml`). On TLS 1.2
+Java always answers a close notice and closes; only on TLS 1.3 does it ignore
+one unless `jdk.tls.acknowledgeCloseNotify` is set. Checked from both ends:
+a client limited to TLS 1.2 against the uncapped gateway noticed a crash in
+0.5 s, while a TLS 1.3 client next to it had still not noticed 75 s later. Cost: clients of this
+listener cannot use TLS 1.3.
+
+**B. TLS passthrough.** The gateway reads only the server name and forwards
+the encrypted stream; the broker terminates TLS on its own listener
+(`manifests/10-passthrough.yaml`, plus a second acceptor in
+`manifests/03-broker.yaml`). The gateway's client side is then plain TCP, so
+its close is a real TCP close that any client sees. TLS 1.3 stays available.
+Costs: the client-facing certificate lives on the broker and not on the
+gateway, and traffic is encrypted twice between gateway and sidecar. The
+gateway is still in its own namespace, a VirtualService still routes (a `tls`
+route in place of `tcp`), and gateway to sidecar is still mesh mTLS.
+
+Both are deployed side by side in the lab: A on `amq.apps.example.com`,
+B on `amq-pt.apps.example.com`. **Every result in the sections below
+was measured before A was applied**, with the gateway offering TLS 1.3.
+
+Not tested for either: clients that are not Java, and the idle-timeout and
+drain cases (same close notice, so the same result is expected).
+
+### What Red Hat supports
+
+Checked against the OpenShift Service Mesh 3.5 feature support tables and the
+AMQ Broker 7.14 documentation on 2026-12-09.
+
+| Used here | Status |
+|---|---|
+| Gateway, VirtualService, DestinationRule; TCP and TLS protocols | GA |
+| Gateway injection; TLS termination and SNI in gateways | GA |
+| Connection pool settings (DestinationRule) | GA |
+| PeerAuthentication, mesh mTLS, discovery selectors | GA |
+| `maxProtocolVersion` and `PASSTHROUGH` | standard fields of the GA Gateway API; the tables have no row per field |
+| AMQ Broker acceptor with TLS from a PEM secret | documented since AMQ Broker 7.12 |
+| `jdk.tls.acknowledgeCloseNotify` (client-side alternative) | documented JDK property since JDK 11 |
+| EnvoyFilter | **not supported** ("Developer Preview"; "not supported, except where explicitly documented") |
+| ProxyConfig `runtimeValues` | ProxyConfig is GA, but upstream Istio calls this field unsupported, and no flag exists for this anyway |
+
+- **EnvoyFilter appears in this repo only in `manifests/08-heartbeat-test.yaml`,**
+  as a way to provoke a fault during testing. It is not deployed and is not
+  part of the setup.
+- **AMQ Broker behind a service mesh:** no statement was found either way in
+  the AMQ Broker supported-configurations article, the 7.14 deployment guide
+  or the 7.12 to 7.14 release notes. Whether Red Hat supports a broker with a
+  sidecar is a question to put to Red Hat directly.
+- Killing the broker process is fault injection for the test, not
+  configuration.
+
+Sources: https://docs.redhat.com/en/documentation/red_hat_openshift_service_mesh/3.5/html/release_notes/ossm-release-notes-feature-support-tables
+and https://docs.redhat.com/en/documentation/red_hat_amq_broker/7.14/html-single/deploying_amq_broker_on_openshift/index
+
 ## Protocols
 
 The broker has one listener on 61616 that accepts every protocol, and the
@@ -301,6 +379,8 @@ Stated from general Istio behaviour, not measured in this test:
 | `manifests/07-silent-client.yaml` | The idle-test consumer |
 | `manifests/08-heartbeat-test.yaml` | Test only, not left deployed: a 20 s sidecar idle timeout and two extra clients, for "When the broker side closes first" |
 | `manifests/09-heartbeat-settings.yaml` | Test only, not left deployed: four core consumers with different heartbeat settings |
+| `manifests/10-passthrough.yaml` | The passthrough way in (option B): Service, DestinationRule, Gateway, VirtualService, Route and a test client |
+| `manifests/broker-cert.pem` | Not included. The broker's certificate for the passthrough listener goes here |
 | `manifests/gateway-cert.pem` | Not included. Your gateway's certificate goes here; the commands below create it |
 | `check.sh` | Prints every connect and disconnect the test clients logged |
 | `tests/proto_stomp_mqtt.py` | STOMP and MQTT round trips through the gateway, no client library needed |
@@ -320,6 +400,10 @@ No password or private key is in this repo.
   after the Secret was created.
 - **ConfigMap `gateway-cert`** (`amq-client`) holds `gateway-cert.pem` for
   the clients to trust.
+- **For the passthrough way in:** the Secret `tls-ptls` (`amq-mesh`) holds the
+  broker's certificate and key, made the same way as the gateway's, and the
+  ConfigMap `broker-cert` (`amq-client`) holds `broker-cert.pem`. The private
+  key was deleted after the Secret was created.
 
 To rebuild from scratch: apply `01` and wait for both operators, apply `02`,
 `03`, `04`, `05`, create the three objects above, then apply `06` and `07`.
@@ -352,7 +436,7 @@ They are PNG so they display anywhere. `rsvg-convert` does the rendering.
 
 ## Remove everything
 
-    oc delete -f manifests/07-silent-client.yaml -f manifests/06-clients.yaml -f manifests/05-gateway.yaml -f manifests/04-broker-mesh-policy.yaml -f manifests/03-broker.yaml
+    oc delete -f manifests/10-passthrough.yaml -f manifests/07-silent-client.yaml -f manifests/06-clients.yaml -f manifests/05-gateway.yaml -f manifests/04-broker-mesh-policy.yaml -f manifests/03-broker.yaml
     oc delete pvc --all -n amq-mesh
     oc delete -f manifests/02-mesh.yaml
     oc delete sub servicemeshoperator3 -n openshift-operators

@@ -34,6 +34,15 @@ spec:
       port: 61616
       protocols: all
       expose: false
+    # TLS on the broker itself, for the passthrough way in
+    # (manifests/10-passthrough.yaml). The Secret holds a PEM certificate and
+    # key; the -ptls suffix tells the operator it is PEM.
+    - name: tls
+      port: 61617
+      protocols: all
+      sslEnabled: true
+      sslSecret: tls-ptls
+      expose: false
   console:
     expose: false
 ---

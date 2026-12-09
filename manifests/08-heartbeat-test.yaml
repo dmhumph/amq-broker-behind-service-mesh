@@ -16,7 +16,10 @@
 # pings and the next ping goes into a gateway with nothing behind it.
 #
 # TEST ONLY. Remove the EnvoyFilter afterwards: with it, any connection that
-# is quiet for 20 s is cut.
+# is quiet for 20 s is cut. EnvoyFilter is also not supported by Red Hat in
+# OpenShift Service Mesh ("Developer Preview ... not supported, except where
+# explicitly documented"), so it must not be part of a real setup. It was used
+# here only to provoke the fault.
 apiVersion: networking.istio.io/v1alpha3
 kind: EnvoyFilter
 metadata:
