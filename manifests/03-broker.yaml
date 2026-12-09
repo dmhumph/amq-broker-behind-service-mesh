@@ -9,7 +9,10 @@ metadata:
   namespace: amq-mesh
 spec:
   deploymentPlan:
-    size: 1
+    # Two brokers in one cluster (see 11-two-brokers.yaml and README, "Two brokers").
+    # Going back to 1 strands whatever is queued on the second broker unless
+    # message migration is switched on first.
+    size: 2
     requireLogin: true
     persistenceEnabled: true
     journalType: nio

@@ -1,0 +1,31 @@
+# Two brokers in a cluster, behind the same mesh rules.
+#
+# The second broker itself is one line in 03-broker.yaml (deploymentPlan.size: 2).
+# This file adds the one thing the mesh needs that the broker operator does not
+# create: a Service that names the brokers' failure-detection port.
+#
+# Why: the brokers find and watch each other with JGroups. The operator's
+# headless Service lists the JGroups port 7800, so the sidecars carry it with
+# mesh mTLS. It does not list port 7900, where each broker listens so the other
+# can tell at once when it dies (JGroups FD_SOCK2). A port no Service names is
+# sent in plain text, and the receiving sidecar refuses plain text under STRICT
+# mTLS. Without this Service a crashed broker is only missed after a 40 s
+# timeout, its replacement cannot rejoin in that time, and the liveness probe
+# kills it once more (measured: see README, "Two brokers").
+#
+# An ordinary headless Service, no mesh exception and no plain text.
+apiVersion: v1
+kind: Service
+metadata:
+  name: broker-jgroups-fd
+  namespace: amq-mesh
+spec:
+  clusterIP: None
+  publishNotReadyAddresses: true   # brokers talk to each other before they are Ready
+  selector:
+    ActiveMQArtemis: broker
+    application: broker-app
+  ports:
+    - name: tcp-jgroups-fd
+      port: 7900
+      targetPort: 7900

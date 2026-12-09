@@ -89,7 +89,7 @@ spec:
           command: ["/bin/bash", "-c"]
           args:
             - |
-              URL='tcp://amq-pt.apps.example.com:443?sslEnabled=true&sniHost=amq-pt.apps.example.com&trustStoreType=PEM&trustStorePath=/certs/broker-cert.pem&verifyHost=true&clientFailureCheckPeriod=-1&connectionTTL=-1'
+              URL='tcp://amq-pt.apps.example.com:443?sslEnabled=true&sniHost=amq-pt.apps.example.com&trustStoreType=PEM&trustStorePath=/certs/broker-cert.pem&verifyHost=true&useTopologyForLoadBalancing=false&clientFailureCheckPeriod=-1&connectionTTL=-1'
               while true; do
                 echo "$(date -u +%FT%T.%3NZ) CONNECT (silent-passthrough)"
                 /opt/amq/bin/artemis consumer --silent --protocol CORE --url "$URL" --user "$AMQ_USER" --password "$AMQ_PASSWORD" --destination queue://silent-passthrough --message-count 1 --receive-timeout 86400000 2>&1 | grep -v -i password | tail -3

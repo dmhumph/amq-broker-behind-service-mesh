@@ -12,7 +12,7 @@ Built and measured 2026-12-08 with OpenShift 4.22, Service Mesh 3.5.1
 
 ## The short answer
 
-It works, with the same objects an HTTP app uses. Four things are different:
+It works, with the same objects an HTTP app uses. Six things are different:
 
 1. **Disconnects become visible.** Restarting a gateway pod, or editing the
    broker's own Gateway entry or VirtualService route, closes every open
@@ -33,6 +33,10 @@ It works, with the same objects an HTTP app uses. Four things are different:
    took 50 to 120 s, with the broker itself back in about 20 s. Capping the
    gateway at TLS 1.2, or passing TLS through to the broker, brings it under
    a second with no client change. See "Making the gateway hang up".
+6. **Two brokers work, with two additions.** The brokers cluster through
+   their sidecars on mesh mTLS and a crash then costs a client about 2.5 s.
+   Core clients need `useTopologyForLoadBalancing=false`, and the brokers'
+   failure-detection port needs a Service of its own. See "Two brokers".
 
 ## How one connection travels
 
@@ -278,6 +282,9 @@ AMQ Broker 7.14 documentation on 2026-12-09.
 | PeerAuthentication, mesh mTLS, discovery selectors | GA |
 | `maxProtocolVersion` and `PASSTHROUGH` | standard fields of the GA Gateway API; the tables have no row per field |
 | AMQ Broker acceptor with TLS from a PEM secret | documented since AMQ Broker 7.12 |
+| Clustered brokers (`deploymentPlan.size` above 1) | documented (AMQ Broker 7.14 deployment guide, "Deploy clustered brokers") |
+| `useTopologyForLoadBalancing=false` on core clients | Red Hat's documented setting for clients outside the cluster (same guide, "Unsupported features") |
+| The extra Service for port 7900 | an ordinary Kubernetes Service, no mesh exception; the AMQ documentation does not mention it |
 | `jdk.tls.acknowledgeCloseNotify` (client-side alternative) | documented JDK property since JDK 11 |
 | EnvoyFilter | **not supported** ("Developer Preview"; "not supported, except where explicitly documented") |
 | ProxyConfig `runtimeValues` | ProxyConfig is GA, but upstream Istio calls this field unsupported, and no flag exists for this anyway |
@@ -294,6 +301,97 @@ AMQ Broker 7.14 documentation on 2026-12-09.
 
 Sources: https://docs.redhat.com/en/documentation/red_hat_openshift_service_mesh/3.5/html/release_notes/ossm-release-notes-feature-support-tables
 and https://docs.redhat.com/en/documentation/red_hat_amq_broker/7.14/html-single/deploying_amq_broker_on_openshift/index
+
+## Two brokers
+
+Measured 2026-12-09 with `deploymentPlan.size: 2`: two active brokers that
+form one cluster, which is what the operator builds when the size is above 1.
+Both gateway fixes from the previous section were in place. A leader-follower
+pair (one active broker and a standby on a shared database or shared storage)
+is a different layout and was not tested. The pictures above still show one
+broker; with two, the gateway picks one broker for each new connection.
+
+### What worked with no extra mesh object
+
+- **The brokers found each other and linked up through their sidecars.** The
+  broker-to-broker link runs on mesh mTLS like any other in-mesh traffic (the
+  receiving sidecar logs the mesh server name
+  `outbound_.61616_._.broker-hdls-svc...`). `artemis check cluster` passes on
+  both brokers.
+- **Messages cross between brokers.** 200 messages produced on one broker,
+  with the only consumer on the other: all 200 arrived.
+- **The gateway spreads new connections evenly.** 10 connections landed 5 and
+  5, 20 landed 10 and 10, 40 landed 19 and 21 (`tests/spread.py`).
+- **A crash now costs a client about 2.5 s.** In six crashes the core clients
+  on the crashed broker noticed in 0.4 to 0.7 s, retried 2 s later (their own retry delay) and the
+  first attempt landed on the surviving broker every time. With one broker
+  they had to wait 14 to 24 s for it to come back. The AMQP producer noticed
+  after 3 to 9 s, as before.
+
+### Three things that need attention
+
+**1. Core clients need `useTopologyForLoadBalancing=false`.** A clustered
+broker sends core clients a list of every broker's internal pod name, and the
+client uses that list for its next connections. Those names are not reachable
+through the gateway. Measured with `tests/TopologyTest.java`, six connections
+from one connection factory:
+
+| Client URL | Connections that worked |
+|---|---|
+| defaults | 1 of 6 (the first; one of the failures hung for 30 s) |
+| `&useTopologyForLoadBalancing=false` | 6 of 6 |
+
+This is Red Hat's documented setting for clients outside the cluster, and
+every core client in this repo now has it. The matching setting for Qpid JMS
+clients that use a `failover:` address is
+`failover.amqpOpenServerListAction=IGNORE` (not needed by the AMQP client
+here, which has no `failover:` address, and not tested).
+
+**2. The brokers' failure-detection port needs its own Service.** The brokers
+watch each other with JGroups. The operator's headless Service names the
+JGroups port 7800, so the sidecars carry it on mTLS. It does not name port
+7900, where each broker listens so the other one learns at once that it died.
+A port no Service names leaves the sidecar in plain text, and the receiving
+sidecar refuses plain text under STRICT mTLS (`filter_chain_not_found` in its
+log). `manifests/11-two-brokers.yaml` adds a headless Service that names the
+port. Crashing the broker the other one had joined:
+
+| | Without the Service (3 runs) | With the Service (2 runs) |
+|---|---|---|
+| Replacement waits to rejoin | 21 s (`too many JOIN attempts (10): becoming singleton`) | no wait |
+| Killed once more by its liveness probe | 2 of 3 runs | never |
+| Crashed broker serving again after | 36, 38, 30 s | 9, 9 s |
+| Link between the brokers back after | 63, 63, 32 s | 15, 15 s |
+
+The third run without the Service was a control: the Service was removed
+again and the wait came back. Crashing the other broker without the Service
+(one run) showed no wait: back in 12 s. The explanation that fits is that
+the survivor still lists the dead broker as the group's coordinator until a
+40 s timeout, so the replacement asks a dead member for admission. That part
+is inferred from the logs, not seen directly.
+
+The sidecars also refuse about 20 connections a minute per broker on ports
+7801 to 7810. That is JGroups probing a port range where nothing listens.
+It is noise, not a fault.
+
+**3. Connections do not move back, and messages on a crashed broker wait.**
+
+- After a crash every client sat on the surviving broker and stayed there
+  when the other came back. The mesh balances connections, not load: a
+  returned broker stays empty until clients reconnect for some other reason.
+- 50 messages were parked on a broker with no consumer, then it was crashed.
+  A consumer on the other broker got them 64 s later, once the crashed broker
+  was back and the link between the brokers had re-formed (that run had no
+  failure-detection Service; with it the link was back in 15 s). The second
+  broker shortens how long clients are without a connection. It does not make
+  the messages on a dead broker available.
+
+### Not covered
+
+- Both broker pods run on the same node here. A real setup spreads them
+  (the broker's `affinity` settings); the loss of a node was not tested.
+- Going from two brokers back to one (message migration).
+- Messages in flight during a crash, and what a reconnecting client sees.
 
 ## Protocols
 
@@ -356,11 +454,9 @@ need them.
 
 Stated from general Istio behaviour, not measured in this test:
 
-- Load balancing is per connection. With several brokers a client stays on
-  the broker it first reached until it reconnects.
 - Authorization policies for TCP can match only identity, namespace, address
   and port.
-- A broker cluster (broker-to-broker links through the sidecars).
+- A leader-follower broker pair, and the loss of a whole node.
 - Mesh certificate rotation while connections are open.
 - Service Mesh 2.x. The Gateway, VirtualService, DestinationRule and
   PeerAuthentication objects are the same; installation and how gateway pods
@@ -372,7 +468,7 @@ Stated from general Istio behaviour, not measured in this test:
 |---|---|
 | `manifests/01-operators.yaml` | Service Mesh 3 and AMQ Broker operators |
 | `manifests/02-mesh.yaml` | Control plane, CNI, mesh-wide STRICT mTLS. The mesh only sees namespaces labelled `istio-discovery=enabled` |
-| `manifests/03-broker.yaml` | One broker with a sidecar (namespace `amq-mesh`) and the `broker-tcp` Service |
+| `manifests/03-broker.yaml` | Two clustered brokers, each with a sidecar (namespace `amq-mesh`), and the `broker-tcp` Service |
 | `manifests/04-broker-mesh-policy.yaml` | The 8161 exception and the DestinationRule |
 | `manifests/05-gateway.yaml` | Gateway pods, Service, passthrough Route, Gateway, VirtualService (gateway in namespace `mesh-ingress`) |
 | `manifests/06-clients.yaml` | A core consumer and an AMQP producer outside the mesh (namespace `amq-client`) |
@@ -380,11 +476,14 @@ Stated from general Istio behaviour, not measured in this test:
 | `manifests/08-heartbeat-test.yaml` | Test only, not left deployed: a 20 s sidecar idle timeout and two extra clients, for "When the broker side closes first" |
 | `manifests/09-heartbeat-settings.yaml` | Test only, not left deployed: four core consumers with different heartbeat settings |
 | `manifests/10-passthrough.yaml` | The passthrough way in (option B): Service, DestinationRule, Gateway, VirtualService, Route and a test client |
+| `manifests/11-two-brokers.yaml` | The Service that names the brokers' failure-detection port 7900 |
 | `manifests/broker-cert.pem` | Not included. The broker's certificate for the passthrough listener goes here |
 | `manifests/gateway-cert.pem` | Not included. Your gateway's certificate goes here; the commands below create it |
 | `check.sh` | Prints every connect and disconnect the test clients logged |
 | `tests/proto_stomp_mqtt.py` | STOMP and MQTT round trips through the gateway, no client library needed |
 | `tests/OpenWireTest.java`, `tests/run_openwire.sh` | OpenWire round trip, compiled and run inside a client pod |
+| `tests/spread.py` | Opens N connections through the gateway and holds them, to see how they spread over the brokers |
+| `tests/TopologyTest.java`, `tests/run_topology.sh` | Several connections from one core connection factory, with and without `useTopologyForLoadBalancing=false` |
 
 Applied by hand with `oc apply`, as cluster admin.
 
@@ -407,6 +506,7 @@ No password or private key is in this repo.
 
 To rebuild from scratch: apply `01` and wait for both operators, apply `02`,
 `03`, `04`, `05`, create the three objects above, then apply `06` and `07`.
+For the passthrough way in and the second broker also apply `10` and `11`.
 
 Commands of this form create the three objects (replace the host name with
 the one in your Route and Gateway):
@@ -436,7 +536,7 @@ They are PNG so they display anywhere. `rsvg-convert` does the rendering.
 
 ## Remove everything
 
-    oc delete -f manifests/10-passthrough.yaml -f manifests/07-silent-client.yaml -f manifests/06-clients.yaml -f manifests/05-gateway.yaml -f manifests/04-broker-mesh-policy.yaml -f manifests/03-broker.yaml
+    oc delete -f manifests/11-two-brokers.yaml -f manifests/10-passthrough.yaml -f manifests/07-silent-client.yaml -f manifests/06-clients.yaml -f manifests/05-gateway.yaml -f manifests/04-broker-mesh-policy.yaml -f manifests/03-broker.yaml
     oc delete pvc --all -n amq-mesh
     oc delete -f manifests/02-mesh.yaml
     oc delete sub servicemeshoperator3 -n openshift-operators

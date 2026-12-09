@@ -62,7 +62,7 @@ spec:
           command: ["/bin/bash", "-c"]
           args:
             - |
-              URL='tcp://amq.apps.example.com:443?sslEnabled=true&sniHost=amq.apps.example.com&trustStoreType=PEM&trustStorePath=/certs/gateway-cert.pem&verifyHost=true'
+              URL='tcp://amq.apps.example.com:443?sslEnabled=true&sniHost=amq.apps.example.com&trustStoreType=PEM&trustStorePath=/certs/gateway-cert.pem&verifyHost=true&useTopologyForLoadBalancing=false'
               while true; do
                 echo "$(date -u +%FT%T.%3NZ) CONNECT (heartbeat)"
                 /opt/amq/bin/artemis consumer --silent --protocol CORE --url "$URL" --user "$AMQ_USER" --password "$AMQ_PASSWORD" --destination queue://hbtest --message-count 1 --receive-timeout 86400000 2>&1 | grep -v -i password | grep -E "AMQ[0-9]+|Exception" | head -3
@@ -95,7 +95,7 @@ spec:
           command: ["/bin/bash", "-c"]
           args:
             - |
-              URL='tcp://amq.apps.example.com:443?sslEnabled=true&sniHost=amq.apps.example.com&trustStoreType=PEM&trustStorePath=/certs/gateway-cert.pem&verifyHost=true&clientFailureCheckPeriod=-1&connectionTTL=-1'
+              URL='tcp://amq.apps.example.com:443?sslEnabled=true&sniHost=amq.apps.example.com&trustStoreType=PEM&trustStorePath=/certs/gateway-cert.pem&verifyHost=true&useTopologyForLoadBalancing=false&clientFailureCheckPeriod=-1&connectionTTL=-1'
               while true; do
                 echo "$(date -u +%FT%T.%3NZ) CONNECT (silent-ack)"
                 /opt/amq/bin/artemis consumer --silent --protocol CORE --url "$URL" --user "$AMQ_USER" --password "$AMQ_PASSWORD" --destination queue://silentack --message-count 1 --receive-timeout 86400000 2>&1 | grep -v -i password | grep -E "AMQ[0-9]+" | head -2
