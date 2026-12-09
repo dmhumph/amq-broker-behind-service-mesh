@@ -1,0 +1,125 @@
+# Heartbeat settings test: the same quiet core consumer four times, each with a
+# different clientFailureCheckPeriod / connectionTTL on its connection URL.
+# Used to measure how long each takes to notice a broker crash.
+#
+#   hb-default   30 s / 60 s   (the core client's defaults)
+#   hb-10-20     10 s / 20 s
+#   hb-5-10       5 s / 10 s
+#   hb-2-4        2 s /  4 s
+#
+# TEST ONLY, not left deployed.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: hb-default
+  namespace: amq-client
+spec:
+  replicas: 1
+  selector: {matchLabels: {app: hb-default}}
+  template:
+    metadata: {labels: {app: hb-default, test: heartbeat-settings}}
+    spec:
+      containers:
+        - name: client
+          image: registry.redhat.io/amq7/amq-broker-rhel9@sha256:4899f58fa1026c258fccb0f23cbc9d8394cae46f309848726ee314190de16257
+          envFrom: [{secretRef: {name: broker-credentials}}]
+          command: ["/bin/bash", "-c"]
+          args:
+            - |
+              URL='tcp://amq.apps.example.com:443?sslEnabled=true&sniHost=amq.apps.example.com&trustStoreType=PEM&trustStorePath=/certs/gateway-cert.pem&verifyHost=true'
+              while true; do
+                echo "$(date -u +%FT%T.%3NZ) CONNECT (hb-default)"
+                /opt/amq/bin/artemis consumer --silent --protocol CORE --url "$URL" --user "$AMQ_USER" --password "$AMQ_PASSWORD" --destination queue://hb-default --message-count 1 --receive-timeout 86400000 2>&1 | grep -v -i password | grep -E "AMQ[0-9]+" | head -2
+                echo "$(date -u +%FT%T.%3NZ) CONNECTION ENDED (hb-default)"
+                sleep 2
+              done
+          volumeMounts: [{name: certs, mountPath: /certs}]
+          resources: {requests: {cpu: 50m, memory: 256Mi}, limits: {memory: 512Mi}}
+      volumes: [{name: certs, configMap: {name: gateway-cert}}]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: hb-10-20
+  namespace: amq-client
+spec:
+  replicas: 1
+  selector: {matchLabels: {app: hb-10-20}}
+  template:
+    metadata: {labels: {app: hb-10-20, test: heartbeat-settings}}
+    spec:
+      containers:
+        - name: client
+          image: registry.redhat.io/amq7/amq-broker-rhel9@sha256:4899f58fa1026c258fccb0f23cbc9d8394cae46f309848726ee314190de16257
+          envFrom: [{secretRef: {name: broker-credentials}}]
+          command: ["/bin/bash", "-c"]
+          args:
+            - |
+              URL='tcp://amq.apps.example.com:443?sslEnabled=true&sniHost=amq.apps.example.com&trustStoreType=PEM&trustStorePath=/certs/gateway-cert.pem&verifyHost=true&clientFailureCheckPeriod=10000&connectionTTL=20000'
+              while true; do
+                echo "$(date -u +%FT%T.%3NZ) CONNECT (hb-10-20)"
+                /opt/amq/bin/artemis consumer --silent --protocol CORE --url "$URL" --user "$AMQ_USER" --password "$AMQ_PASSWORD" --destination queue://hb-10-20 --message-count 1 --receive-timeout 86400000 2>&1 | grep -v -i password | grep -E "AMQ[0-9]+" | head -2
+                echo "$(date -u +%FT%T.%3NZ) CONNECTION ENDED (hb-10-20)"
+                sleep 2
+              done
+          volumeMounts: [{name: certs, mountPath: /certs}]
+          resources: {requests: {cpu: 50m, memory: 256Mi}, limits: {memory: 512Mi}}
+      volumes: [{name: certs, configMap: {name: gateway-cert}}]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: hb-5-10
+  namespace: amq-client
+spec:
+  replicas: 1
+  selector: {matchLabels: {app: hb-5-10}}
+  template:
+    metadata: {labels: {app: hb-5-10, test: heartbeat-settings}}
+    spec:
+      containers:
+        - name: client
+          image: registry.redhat.io/amq7/amq-broker-rhel9@sha256:4899f58fa1026c258fccb0f23cbc9d8394cae46f309848726ee314190de16257
+          envFrom: [{secretRef: {name: broker-credentials}}]
+          command: ["/bin/bash", "-c"]
+          args:
+            - |
+              URL='tcp://amq.apps.example.com:443?sslEnabled=true&sniHost=amq.apps.example.com&trustStoreType=PEM&trustStorePath=/certs/gateway-cert.pem&verifyHost=true&clientFailureCheckPeriod=5000&connectionTTL=10000'
+              while true; do
+                echo "$(date -u +%FT%T.%3NZ) CONNECT (hb-5-10)"
+                /opt/amq/bin/artemis consumer --silent --protocol CORE --url "$URL" --user "$AMQ_USER" --password "$AMQ_PASSWORD" --destination queue://hb-5-10 --message-count 1 --receive-timeout 86400000 2>&1 | grep -v -i password | grep -E "AMQ[0-9]+" | head -2
+                echo "$(date -u +%FT%T.%3NZ) CONNECTION ENDED (hb-5-10)"
+                sleep 2
+              done
+          volumeMounts: [{name: certs, mountPath: /certs}]
+          resources: {requests: {cpu: 50m, memory: 256Mi}, limits: {memory: 512Mi}}
+      volumes: [{name: certs, configMap: {name: gateway-cert}}]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: hb-2-4
+  namespace: amq-client
+spec:
+  replicas: 1
+  selector: {matchLabels: {app: hb-2-4}}
+  template:
+    metadata: {labels: {app: hb-2-4, test: heartbeat-settings}}
+    spec:
+      containers:
+        - name: client
+          image: registry.redhat.io/amq7/amq-broker-rhel9@sha256:4899f58fa1026c258fccb0f23cbc9d8394cae46f309848726ee314190de16257
+          envFrom: [{secretRef: {name: broker-credentials}}]
+          command: ["/bin/bash", "-c"]
+          args:
+            - |
+              URL='tcp://amq.apps.example.com:443?sslEnabled=true&sniHost=amq.apps.example.com&trustStoreType=PEM&trustStorePath=/certs/gateway-cert.pem&verifyHost=true&clientFailureCheckPeriod=2000&connectionTTL=4000'
+              while true; do
+                echo "$(date -u +%FT%T.%3NZ) CONNECT (hb-2-4)"
+                /opt/amq/bin/artemis consumer --silent --protocol CORE --url "$URL" --user "$AMQ_USER" --password "$AMQ_PASSWORD" --destination queue://hb-2-4 --message-count 1 --receive-timeout 86400000 2>&1 | grep -v -i password | grep -E "AMQ[0-9]+" | head -2
+                echo "$(date -u +%FT%T.%3NZ) CONNECTION ENDED (hb-2-4)"
+                sleep 2
+              done
+          volumeMounts: [{name: certs, mountPath: /certs}]
+          resources: {requests: {cpu: 50m, memory: 256Mi}, limits: {memory: 512Mi}}
+      volumes: [{name: certs, configMap: {name: gateway-cert}}]

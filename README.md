@@ -65,6 +65,7 @@ It works, with the same objects an HTTP app uses. Four things are different:
 | Broker pod restarted again, five clients including one with heartbeats off | all noticed within 3 s; reconnected 32 to 35 s after the delete |
 | Broker process killed (crash), default heartbeats | broker back in 14 to 24 s; clients found out 48 to 118 s after the kill |
 | Broker process killed (crash), heartbeats off | client never found out |
+| Broker process killed (crash), core client with heartbeat settings of 10 s / 20 s, 5 s / 10 s, 2 s / 4 s | found out in 33 to 40 s, 14 to 20 s, 7 s |
 
 ### Idle connections
 
@@ -133,8 +134,8 @@ dead connection to the sidecar; only then does the gateway close the client.
 So heartbeats do detect it, within about two heartbeat intervals, which for
 the core client's defaults (ping every 30 s, give up after 60 s) is up to a
 minute. During that time the broker has no consumer for that client. Shorter
-`clientFailureCheckPeriod` and `connectionTTL` values should shorten it; that
-was not tested. The JVM option
+`clientFailureCheckPeriod` and `connectionTTL` values shorten it (measured
+below, under "Shorter heartbeat settings"). The JVM option
 removes the wait for Java clients: Java then answers the close notice and the
 gateway finishes closing. Other client libraries were not tested.
 
@@ -180,6 +181,41 @@ What the logs show:
 So a crash is the worst case for Java clients with default settings: the
 broker is back in about 20 s, and the clients take 50 to 120 s to find out.
 The same JVM option brings that down to the broker's own restart time.
+
+### Shorter heartbeat settings
+
+Tested 2026-12-09 with `manifests/09-heartbeat-settings.yaml`: the same quiet
+core consumer four times, each with different `clientFailureCheckPeriod` and
+`connectionTTL` values on its connection URL, and the broker crashed three
+times as above. Time from the kill to the client noticing:
+
+| `clientFailureCheckPeriod` / `connectionTTL` | Run 1 | Run 2 | Run 3 |
+|---|---|---|---|
+| 30 s / 60 s (the defaults) | 99 s | 93 s | 80 s |
+| 10 s / 20 s | 39 s | 33 s | 40 s |
+| 5 s / 10 s | 20 s | 14 s | 18 s |
+| 2 s / 4 s | 7 s | 7 s | 0.4 s |
+
+- **The time to notice follows `connectionTTL`:** every value but one lies
+  between one and two times the TTL. In run 3's debug log (the one
+  examined) the gateway did not close these connections; each client closed
+  its own.
+- **The 0.4 s value** is a connection the proxies closed outright at the
+  kill and did not leave half-open. Why that one was treated differently
+  was not established.
+- **No false disconnects:** none of the four settings dropped a connection
+  outside the three crashes, over about 15 minutes with an idle broker. Load,
+  long garbage-collection pauses and a slow network were not tested, and
+  those are where a 4 s limit would be at risk.
+- **Reconnecting is then limited by the broker.** With 2 s / 4 s the client
+  was connected again 15 s after the first kill, which is the broker's own
+  restart time. In runs 2 and 3 Kubernetes delayed the restart because the
+  container had been killed repeatedly (28 s and 38 s), so those reconnect
+  times say nothing about the settings.
+
+`connectionTTL` set by the client is also how long the broker waits before it
+drops that client, so both sides get the shorter limit. That is from the
+Artemis documentation, not measured here.
 
 ## Protocols
 
@@ -264,6 +300,7 @@ Stated from general Istio behaviour, not measured in this test:
 | `manifests/06-clients.yaml` | A core consumer and an AMQP producer outside the mesh (namespace `amq-client`) |
 | `manifests/07-silent-client.yaml` | The idle-test consumer |
 | `manifests/08-heartbeat-test.yaml` | Test only, not left deployed: a 20 s sidecar idle timeout and two extra clients, for "When the broker side closes first" |
+| `manifests/09-heartbeat-settings.yaml` | Test only, not left deployed: four core consumers with different heartbeat settings |
 | `manifests/gateway-cert.pem` | Not included. Your gateway's certificate goes here; the commands below create it |
 | `check.sh` | Prints every connect and disconnect the test clients logged |
 | `tests/proto_stomp_mqtt.py` | STOMP and MQTT round trips through the gateway, no client library needed |
