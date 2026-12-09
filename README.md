@@ -28,8 +28,9 @@ It works, with the same objects an HTTP app uses. Four things are different:
 5. **Clients must keep heartbeats on.** When the broker's side of a
    connection closes first, the gateway does not hang up on the client. It
    sends a TLS-level close notice that Java clients ignore by default, and the
-   client finds out only when its own traffic or heartbeats fail. See
-   "When the broker side closes first".
+   client finds out only when its own traffic or heartbeats fail. After a
+   broker crash that took 50 to 120 s, with the broker itself back in about
+   20 s. See "When the broker side closes first".
 
 ## How one connection travels
 
@@ -62,6 +63,8 @@ It works, with the same objects an HTTP app uses. Four things are different:
 | The same, the other 2 times out of 12 | broker side cut after 1 hour, but the client was left holding a dead connection for a second hour |
 | Broker side closed first, client with default heartbeats | client found out 40 to 56 s later |
 | Broker pod restarted again, five clients including one with heartbeats off | all noticed within 3 s; reconnected 32 to 35 s after the delete |
+| Broker process killed (crash), default heartbeats | broker back in 14 to 24 s; clients found out 48 to 118 s after the kill |
+| Broker process killed (crash), heartbeats off | client never found out |
 
 ### Idle connections
 
@@ -138,7 +141,45 @@ gateway finishes closing. Other client libraries were not tested.
 A clean broker restart is a different case. With the 20 s timeout removed,
 deleting the broker pod was noticed by every client within 3 s, including the
 one with heartbeats off, and all were reconnected 32 to 35 s after the delete.
-A broker crash (process killed, no clean shutdown) was not tested.
+
+### A broker crash
+
+Tested twice on 2026-12-09: the broker's Java process was killed with
+`kill -9` from the node. The pod and its sidecar stayed up, and the container
+restarted in place. The broker accepted connections again 14 to 24 s after
+the kill.
+
+| Client | Run 1 | Run 2 |
+|---|---|---|
+| Core, heartbeats off, JVM option `-Djdk.tls.acknowledgeCloseNotify=true` | 0.05 s | 0.1 s |
+| AMQP producer sending every 10 s | 48 s | 59 s |
+| Core consumer, default heartbeats, was receiving a message every 10 s | 78 s | 104 s |
+| Core consumer, default heartbeats, quiet queue | 118 s | 83 s |
+| Core, heartbeats off | never (still unaware when stopped, about 3 minutes later) | never (same) |
+
+Times are from the kill to the moment the client's connection closed. Only
+the first client was back as soon as the broker was; the others stayed on a
+dead connection for one to two minutes while the broker was already up again.
+
+What the logs show:
+
+- The gateway learned of the crash within 0.1 s and sent every client the TLS
+  close notice at once. So the delay is entirely the client not acting on
+  that notice.
+- The core clients were not closed by the gateway here; in run 2's debug log
+  each closed its own connection. The times fit the client checking once per
+  `connectionTTL` (60 s by default) for any data from the broker, which means
+  noticing 60 to 120 s after the last data. All four measurements fall in
+  that range.
+- A crash leaves two hops holding half-open connections (sidecar and
+  gateway), so the gateway needs more client writes before it hangs up than
+  in the test above. For the AMQP producer it did so on the fourth write
+  after the kill. The message it sent 5 s after the kill went nowhere, and it
+  sent no further messages before the connection closed.
+
+So a crash is the worst case for Java clients with default settings: the
+broker is back in about 20 s, and the clients take 50 to 120 s to find out.
+The same JVM option brings that down to the broker's own restart time.
 
 ## Protocols
 

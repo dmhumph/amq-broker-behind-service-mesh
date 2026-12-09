@@ -20,7 +20,7 @@ right = [
     ("The broker's own Gateway entry changed", ["A TLS setting on its server entry.", "Both connections cut 45 s after the change."]),
     ("The broker's own VirtualService route changed", ["A different destination.", "Both connections cut 45 s after the change."]),
     ("Gateway pods restarted (rolling)", ["Each connection cut once, 9 to 18 s into the restart."]),
-    ("Broker pod restarted", ["Cut. Clients were back about 25 s later."]),
+    ("Broker restarted, or crashed", ["Clean restart: every client noticed within 3 s, back in about 30 s.", "Crash: broker back in 20 s, Java clients took 48 to 118 s to notice."]),
     ("Silent for one hour (client heartbeats switched off)", ["Cut after 1 h: the proxies' default idle timeout. In 2 of 12 cycles the", "client was left on a dead connection for a second hour."]),
 ]
 d.group(30, 76, W + 28, 34 + len(left) * P, "SURVIVED", stroke="#4aa87a")
