@@ -1,0 +1,104 @@
+# Heartbeat test: does a client that sends heartbeats notice a connection that
+# has died behind the gateway?
+#
+# The EnvoyFilter gives the broker's sidecar a 20 s idle timeout on inbound
+# connections, well under the gateway's 1 hour, so the sidecar always closes
+# first. That reproduces on demand the state seen by chance in the idle test:
+# broker side gone, gateway still holding the client's side.
+#
+# (A Sidecar object with inboundConnectionPool.tcp.idleTimeout was tried first.
+# It only set the HTTP idle timeout on the inbound cluster and left the TCP
+# proxy's idle timeout unset, so it has no effect on a broker connection.)
+#
+# consumer-heartbeat sits on an empty queue with the core client's default
+# heartbeats (a ping every 30 s, give up after 60 s without an answer). The
+# gaps between pings are longer than 20 s, so the sidecar cuts it between two
+# pings and the next ping goes into a gateway with nothing behind it.
+#
+# TEST ONLY. Remove the EnvoyFilter afterwards: with it, any connection that
+# is quiet for 20 s is cut.
+apiVersion: networking.istio.io/v1alpha3
+kind: EnvoyFilter
+metadata:
+  name: broker-short-idle
+  namespace: amq-mesh
+spec:
+  workloadSelector:
+    labels: {ActiveMQArtemis: broker}
+  configPatches:
+    - applyTo: NETWORK_FILTER
+      match:
+        context: SIDECAR_INBOUND
+        listener:
+          portNumber: 61616
+          filterChain:
+            filter: {name: envoy.filters.network.tcp_proxy}
+      patch:
+        operation: MERGE
+        value:
+          name: envoy.filters.network.tcp_proxy
+          typed_config:
+            "@type": type.googleapis.com/envoy.extensions.filters.network.tcp_proxy.v3.TcpProxy
+            idle_timeout: 20s
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: consumer-heartbeat
+  namespace: amq-client
+spec:
+  replicas: 1
+  selector: {matchLabels: {app: consumer-heartbeat}}
+  template:
+    metadata: {labels: {app: consumer-heartbeat}}
+    spec:
+      containers:
+        - name: client
+          image: registry.redhat.io/amq7/amq-broker-rhel9@sha256:4899f58fa1026c258fccb0f23cbc9d8394cae46f309848726ee314190de16257
+          envFrom: [{secretRef: {name: broker-credentials}}]
+          command: ["/bin/bash", "-c"]
+          args:
+            - |
+              URL='tcp://amq.apps.example.com:443?sslEnabled=true&sniHost=amq.apps.example.com&trustStoreType=PEM&trustStorePath=/certs/gateway-cert.pem&verifyHost=true'
+              while true; do
+                echo "$(date -u +%FT%T.%3NZ) CONNECT (heartbeat)"
+                /opt/amq/bin/artemis consumer --silent --protocol CORE --url "$URL" --user "$AMQ_USER" --password "$AMQ_PASSWORD" --destination queue://hbtest --message-count 1 --receive-timeout 86400000 2>&1 | grep -v -i password | grep -E "AMQ[0-9]+|Exception" | head -3
+                echo "$(date -u +%FT%T.%3NZ) CONNECTION ENDED (heartbeat)"
+                sleep 2
+              done
+          volumeMounts: [{name: certs, mountPath: /certs}]
+          resources: {requests: {cpu: 50m, memory: 256Mi}, limits: {memory: 512Mi}}
+      volumes: [{name: certs, configMap: {name: gateway-cert}}]
+---
+# Same as consumer-silent (no heartbeats), plus one JVM setting:
+# jdk.tls.acknowledgeCloseNotify=true makes Java answer the gateway's TLS
+# close notice with its own, which lets the gateway finish closing.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: consumer-silent-ack
+  namespace: amq-client
+spec:
+  replicas: 1
+  selector: {matchLabels: {app: consumer-silent-ack}}
+  template:
+    metadata: {labels: {app: consumer-silent-ack}}
+    spec:
+      containers:
+        - name: client
+          image: registry.redhat.io/amq7/amq-broker-rhel9@sha256:4899f58fa1026c258fccb0f23cbc9d8394cae46f309848726ee314190de16257
+          envFrom: [{secretRef: {name: broker-credentials}}]
+          env: [{name: JDK_JAVA_OPTIONS, value: "-Djdk.tls.acknowledgeCloseNotify=true"}]
+          command: ["/bin/bash", "-c"]
+          args:
+            - |
+              URL='tcp://amq.apps.example.com:443?sslEnabled=true&sniHost=amq.apps.example.com&trustStoreType=PEM&trustStorePath=/certs/gateway-cert.pem&verifyHost=true&clientFailureCheckPeriod=-1&connectionTTL=-1'
+              while true; do
+                echo "$(date -u +%FT%T.%3NZ) CONNECT (silent-ack)"
+                /opt/amq/bin/artemis consumer --silent --protocol CORE --url "$URL" --user "$AMQ_USER" --password "$AMQ_PASSWORD" --destination queue://silentack --message-count 1 --receive-timeout 86400000 2>&1 | grep -v -i password | grep -E "AMQ[0-9]+" | head -2
+                echo "$(date -u +%FT%T.%3NZ) CONNECTION ENDED (silent-ack)"
+                sleep 2
+              done
+          volumeMounts: [{name: certs, mountPath: /certs}]
+          resources: {requests: {cpu: 50m, memory: 256Mi}, limits: {memory: 512Mi}}
+      volumes: [{name: certs, configMap: {name: gateway-cert}}]

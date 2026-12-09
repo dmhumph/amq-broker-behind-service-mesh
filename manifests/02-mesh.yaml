@@ -1,0 +1,54 @@
+# Mesh control plane (Service Mesh 3.5 / Istio 1.31) for the AMQ test.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: istio-system
+  labels:
+    istio-discovery: enabled
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: istio-cni
+---
+# The CNI plugin sets up the sidecar's traffic redirection, so application
+# pods need no extra privileges. Runs on every node but only acts on pods that
+# carry a sidecar.
+apiVersion: sailoperator.io/v1
+kind: IstioCNI
+metadata:
+  name: default
+spec:
+  namespace: istio-cni
+  version: v1.31.4
+---
+apiVersion: sailoperator.io/v1
+kind: Istio
+metadata:
+  name: default
+spec:
+  namespace: istio-system
+  version: v1.31.4
+  updateStrategy:
+    type: InPlace
+    inactiveRevisionDeletionGracePeriodSeconds: 30
+  values:
+    meshConfig:
+      # istiod only looks at namespaces carrying this label. Everything else
+      # on the cluster (ODF, CNV, the vms namespace) is invisible to the mesh.
+      discoverySelectors:
+        - matchLabels:
+            istio-discovery: enabled
+      # One line per connection in the proxy logs: the only per-connection
+      # record there is for plain TCP.
+      accessLogFile: /dev/stdout
+---
+# Mesh-wide strict mTLS: a sidecar refuses anything that is not mesh mTLS.
+apiVersion: security.istio.io/v1
+kind: PeerAuthentication
+metadata:
+  name: default
+  namespace: istio-system
+spec:
+  mtls:
+    mode: STRICT

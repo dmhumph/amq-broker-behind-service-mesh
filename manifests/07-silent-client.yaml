@@ -1,0 +1,31 @@
+# Idle test: a logged-in consumer on an empty queue with client heartbeats
+# switched OFF (clientFailureCheckPeriod=-1, connectionTTL=-1), so no bytes
+# flow at all. Its log shows how long a truly silent connection survives.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: consumer-silent
+  namespace: amq-client
+spec:
+  replicas: 1
+  selector: {matchLabels: {app: consumer-silent}}
+  template:
+    metadata: {labels: {app: consumer-silent}}
+    spec:
+      containers:
+        - name: client
+          image: registry.redhat.io/amq7/amq-broker-rhel9@sha256:4899f58fa1026c258fccb0f23cbc9d8394cae46f309848726ee314190de16257
+          envFrom: [{secretRef: {name: broker-credentials}}]
+          command: ["/bin/bash", "-c"]
+          args:
+            - |
+              URL='tcp://amq.apps.example.com:443?sslEnabled=true&sniHost=amq.apps.example.com&trustStoreType=PEM&trustStorePath=/certs/gateway-cert.pem&verifyHost=true&clientFailureCheckPeriod=-1&connectionTTL=-1'
+              while true; do
+                echo "$(date -u +%FT%TZ) CONNECT (silent)"
+                /opt/amq/bin/artemis consumer --silent --protocol CORE --url "$URL" --user "$AMQ_USER" --password "$AMQ_PASSWORD" --destination queue://silent --message-count 1 --receive-timeout 86400000 2>&1 | grep -v -i password | tail -3
+                echo "$(date -u +%FT%TZ) CONNECTION ENDED (silent)"
+                sleep 2
+              done
+          volumeMounts: [{name: certs, mountPath: /certs}]
+          resources: {requests: {cpu: 50m, memory: 256Mi}, limits: {memory: 512Mi}}
+      volumes: [{name: certs, configMap: {name: gateway-cert}}]

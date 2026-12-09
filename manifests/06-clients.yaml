@@ -1,0 +1,69 @@
+# Test clients OUTSIDE the mesh (no sidecar, namespace invisible to istiod).
+# They reach the broker the way an external application would: through the
+# route on 443 with TLS + SNI. Each runs in a loop and logs a timestamp every
+# time its connection ends, which is the record of every drop.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: amq-client
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: consumer-core
+  namespace: amq-client
+spec:
+  replicas: 1
+  selector: {matchLabels: {app: consumer-core}}
+  template:
+    metadata: {labels: {app: consumer-core}}
+    spec:
+      containers:
+        - name: client
+          image: registry.redhat.io/amq7/amq-broker-rhel9@sha256:4899f58fa1026c258fccb0f23cbc9d8394cae46f309848726ee314190de16257
+          envFrom: [{secretRef: {name: broker-credentials}}]
+          command: ["/bin/bash", "-c"]
+          args:
+            - |
+              URL='tcp://amq.apps.example.com:443?sslEnabled=true&sniHost=amq.apps.example.com&trustStoreType=PEM&trustStorePath=/certs/gateway-cert.pem&verifyHost=true'
+              while true; do
+                echo "$(date -u +%FT%TZ) CONNECT (core)"
+                /opt/amq/bin/artemis consumer --silent --protocol CORE --url "$URL" --user "$AMQ_USER" --password "$AMQ_PASSWORD" --destination queue://meshtest --message-count 100000000 --receive-timeout 600000 2>&1 | grep -v -i password | tail -5
+                echo "$(date -u +%FT%TZ) CONNECTION ENDED (core)"
+                sleep 2
+              done
+          volumeMounts: [{name: certs, mountPath: /certs}]
+          resources: {requests: {cpu: 50m, memory: 256Mi}, limits: {memory: 512Mi}}
+      volumes: [{name: certs, configMap: {name: gateway-cert}}]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: producer-amqp
+  namespace: amq-client
+spec:
+  replicas: 1
+  selector: {matchLabels: {app: producer-amqp}}
+  template:
+    metadata: {labels: {app: producer-amqp}}
+    spec:
+      containers:
+        - name: client
+          image: registry.redhat.io/amq7/amq-broker-rhel9@sha256:4899f58fa1026c258fccb0f23cbc9d8394cae46f309848726ee314190de16257
+          envFrom: [{secretRef: {name: broker-credentials}}]
+          command: ["/bin/bash", "-c"]
+          args:
+            - |
+              # The AMQP JMS client cannot read a PEM file; build a PKCS12 truststore
+              # from the gateway's (public) certificate. SNI is sent automatically.
+              keytool -importcert -noprompt -alias gateway -file /certs/gateway-cert.pem -keystore /tmp/trust.p12 -storetype PKCS12 -storepass changeit >/dev/null 2>&1
+              URL='amqps://amq.apps.example.com:443?transport.trustStoreLocation=/tmp/trust.p12&transport.trustStorePassword=changeit&transport.verifyHost=true'
+              while true; do
+                echo "$(date -u +%FT%TZ) CONNECT (amqp)"
+                /opt/amq/bin/artemis producer --silent --protocol AMQP --url "$URL" --user "$AMQ_USER" --password "$AMQ_PASSWORD" --destination queue://meshtest --message-count 100000000 --sleep 10000 2>&1 | grep -v -i password | tail -5
+                echo "$(date -u +%FT%TZ) CONNECTION ENDED (amqp)"
+                sleep 2
+              done
+          volumeMounts: [{name: certs, mountPath: /certs}]
+          resources: {requests: {cpu: 50m, memory: 256Mi}, limits: {memory: 512Mi}}
+      volumes: [{name: certs, configMap: {name: gateway-cert}}]

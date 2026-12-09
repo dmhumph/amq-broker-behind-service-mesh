@@ -1,0 +1,135 @@
+# The ingress gateway, in its own namespace, the way HTTP apps get theirs.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: mesh-ingress
+  labels:
+    istio-discovery: enabled
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: amq-gateway
+  namespace: mesh-ingress
+---
+# The gateway reads its TLS certificate from a Secret in its own namespace.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: amq-gateway-secrets
+  namespace: mesh-ingress
+rules:
+  - apiGroups: [""]
+    resources: [secrets]
+    verbs: [get, watch, list]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: amq-gateway-secrets
+  namespace: mesh-ingress
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: amq-gateway-secrets
+subjects:
+  - kind: ServiceAccount
+    name: amq-gateway
+    namespace: mesh-ingress
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: amq-gateway
+  namespace: mesh-ingress
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      istio: amq-gateway
+  template:
+    metadata:
+      annotations:
+        inject.istio.io/templates: gateway
+      labels:
+        istio: amq-gateway
+        sidecar.istio.io/inject: "true"
+    spec:
+      serviceAccountName: amq-gateway
+      containers:
+        - name: istio-proxy
+          image: auto
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: amq-gateway
+  namespace: mesh-ingress
+spec:
+  selector:
+    istio: amq-gateway
+  ports:
+    - name: tls-amq
+      port: 443
+      targetPort: 8443
+---
+# The way in from outside. An OpenShift Route can only carry non-HTTP traffic
+# as TLS passthrough on 443, and it picks the backend from the TLS server name
+# (SNI). So every messaging client MUST connect with TLS and send SNI.
+apiVersion: route.openshift.io/v1
+kind: Route
+metadata:
+  name: amq
+  namespace: mesh-ingress
+spec:
+  host: amq.apps.example.com
+  to:
+    kind: Service
+    name: amq-gateway
+  port:
+    targetPort: tls-amq
+  tls:
+    termination: passthrough
+---
+# The gateway ends the client's TLS here, then opens mesh mTLS to the broker's
+# sidecar. protocol TLS + mode SIMPLE means: decrypt, then treat what is
+# inside as plain TCP.
+apiVersion: networking.istio.io/v1
+kind: Gateway
+metadata:
+  name: amq-gateway
+  namespace: mesh-ingress
+spec:
+  selector:
+    istio: amq-gateway
+  servers:
+    - port:
+        number: 8443
+        name: tls-amq
+        protocol: TLS
+      hosts:
+        - amq.apps.example.com
+      tls:
+        mode: SIMPLE
+        credentialName: amq-gateway-tls
+---
+# Lives with the broker, points at the gateway in the other namespace. For
+# TCP the only things to route on are the port and (because of TLS) the host.
+apiVersion: networking.istio.io/v1
+kind: VirtualService
+metadata:
+  name: broker
+  namespace: amq-mesh
+spec:
+  hosts:
+    - amq.apps.example.com
+  gateways:
+    - mesh-ingress/amq-gateway
+  tcp:
+    - match:
+        - port: 8443
+      route:
+        - destination:
+            host: broker-tcp.amq-mesh.svc.cluster.local
+            port:
+              number: 61616

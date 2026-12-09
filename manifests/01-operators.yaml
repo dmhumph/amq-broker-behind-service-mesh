@@ -1,0 +1,45 @@
+# Operators for the service mesh + AMQ Broker test.
+#
+# Service Mesh 3 (Istio via the Sail operator). All-namespaces install, the
+# only mode it supports.
+apiVersion: operators.coreos.com/v1alpha1
+kind: Subscription
+metadata:
+  name: servicemeshoperator3
+  namespace: openshift-operators
+spec:
+  channel: stable
+  name: servicemeshoperator3
+  source: redhat-operators
+  sourceNamespace: openshift-marketplace
+  installPlanApproval: Automatic
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: amq-mesh
+  labels:
+    # Lets istiod see this namespace (see discoverySelectors in 02-mesh.yaml).
+    istio-discovery: enabled
+---
+# AMQ Broker operator, watching only its own namespace. The operator pod stays
+# OUT of the mesh; only the broker pod gets a sidecar (label on the broker CR).
+apiVersion: operators.coreos.com/v1
+kind: OperatorGroup
+metadata:
+  name: amq-mesh
+  namespace: amq-mesh
+spec:
+  targetNamespaces: [amq-mesh]
+---
+apiVersion: operators.coreos.com/v1alpha1
+kind: Subscription
+metadata:
+  name: amq-broker-rhel9
+  namespace: amq-mesh
+spec:
+  channel: 7.14.x
+  name: amq-broker-rhel9
+  source: redhat-operators
+  sourceNamespace: openshift-marketplace
+  installPlanApproval: Automatic

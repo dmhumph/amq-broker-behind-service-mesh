@@ -1,0 +1,282 @@
+# A message broker behind the service mesh (lab test)
+
+A working test on a lab OpenShift cluster that answers one question:
+
+> If a message broker has to follow the same mesh rules as HTTP applications
+> (traffic in through a gateway in its own namespace, a VirtualService, and a
+> sidecar with mTLS next to the workload), what changes because the traffic
+> is one long-lived TCP connection and not a stream of short HTTP calls?
+
+Built and measured 2026-12-08 with OpenShift 4.22, Service Mesh 3.5.1
+(Istio 1.31.4) and AMQ Broker 7.14.2 (ActiveMQ Artemis).
+
+## The short answer
+
+It works, with the same objects an HTTP app uses. Four things are different:
+
+1. **Disconnects become visible.** Restarting a gateway pod, or editing the
+   broker's own Gateway entry or VirtualService route, closes every open
+   broker connection. For HTTP the same events are invisible. Clients must
+   reconnect by themselves.
+2. **The way in must be TLS with a server name (SNI).** An OpenShift Route
+   carries non-HTTP traffic only as TLS passthrough on 443.
+3. **The mesh sees bytes, not messages.** No retries, no per-message
+   balancing, metrics or routing rules. The broker also loses the client's
+   address: every client appears as `127.0.0.6`.
+4. **Anything outside the mesh that talks to the broker needs an exception.**
+   Here that was the AMQ operator on the management port.
+5. **Clients must keep heartbeats on.** When the broker's side of a
+   connection closes first, the gateway does not hang up on the client. It
+   sends a TLS-level close notice that Java clients ignore by default, and the
+   client finds out only when its own traffic or heartbeats fail. See
+   "When the broker side closes first".
+
+## How one connection travels
+
+![connection path](docs/diagrams/connection-path.png)
+
+## HTTP calls and a broker connection through the same gateway
+
+![http vs tcp](docs/diagrams/http-vs-tcp.png)
+
+## Which object does what, and who owns it
+
+![mesh objects](docs/diagrams/mesh-objects.png)
+
+## What cuts an open connection (measured)
+
+![what cuts a connection](docs/diagrams/what-cuts-a-connection.png)
+
+| Event | Open connections |
+|---|---|
+| istiod (control plane) restarted | survived |
+| Another application's host added and removed on the same gateway port | survived |
+| The broker's DestinationRule changed | survived |
+| The broker's own Gateway entry changed (a TLS setting) | both cut, 45 s after the change |
+| The broker's own VirtualService route changed | both cut, 45 s after the change |
+| Gateway pods restarted (rolling) | each cut once, 9 to 18 s in |
+| Broker pod restarted | cut; clients back about 25 s later |
+| A pod outside the mesh connecting straight to the broker Service | reset by the sidecar (STRICT mTLS holds) |
+| 14 hours with normal client heartbeats | survived on one connection each; 5,005 of 5,005 messages delivered |
+| A fully silent connection (client heartbeats off) | cut after exactly 1 hour, 10 times out of 12 |
+| The same, the other 2 times out of 12 | broker side cut after 1 hour, but the client was left holding a dead connection for a second hour |
+| Broker side closed first, client with default heartbeats | client found out 40 to 56 s later |
+| Broker pod restarted again, five clients including one with heartbeats off | all noticed within 3 s; reconnected 32 to 35 s after the delete |
+
+### Idle connections
+
+Neither the gateway nor the sidecar sets an idle timeout for the broker's TCP
+route, which leaves Envoy's default of 1 hour. The OpenShift router's tunnel
+timeout is also 1 hour. Normal clients send heartbeats (the core client pings
+every 30 s, AMQP exchanges empty frames), so they never go idle.
+
+`manifests/07-silent-client.yaml` runs a consumer with heartbeats switched
+off to measure what happens to a truly silent connection.
+
+**Result:** the silent connection was closed after exactly one hour
+(3,600,172 ms in the gateway's log, 3,600,171 ms in the sidecar's). Gateway,
+sidecar and router all have the same 1 hour limit, so the logs do not show
+which of them acted first. Over the same hour the two clients that send
+heartbeats each kept a single connection, and all 364 messages sent were
+delivered.
+
+**Followed overnight (12 cycles, 2026-12-08 21:42 to 2026-12-09 11:43 UTC):**
+ten cycles ended after one hour as above. In the other two the client's
+connection lasted two hours (7,200,231 ms and 7,200,152 ms in the gateway's
+log) while the sidecar's log shows the broker side closed at one hour. During
+the second hour of one of them, checked live:
+
+- the client's socket was still established,
+- the gateway still held the client's side open, with no connection behind it,
+- the broker listed no consumer on the queue.
+
+A message sent to that queue in that hour would have sat undelivered. The
+gateway and the sidecar run the same one-hour timer. When the gateway's fires
+first it closes both sides. In these two cycles the sidecar's fired first (by
+milliseconds), and the gateway kept the client's side while its own timer ran a
+second hour. The next section shows why.
+
+So: a client with heartbeats on is unaffected, and its heartbeats are also
+what tell it that a connection has died behind the gateway. A client or
+bridge that turns them off, or sits behind something that swallows them,
+loses its connection after an hour of silence. The limit can be raised per route
+(`connectionPool.tcp.idleTimeout` in the DestinationRule, plus the router's
+tunnel timeout annotation on the Route). Both settings exist; neither was
+changed or tested here. The sidecar's own inbound limit is a separate
+setting: a Sidecar object with `inboundConnectionPool.tcp.idleTimeout` was
+tried and did not change it (it only set an HTTP timeout); an EnvoyFilter did.
+
+### When the broker side closes first
+
+Tested 2026-12-09 with `manifests/08-heartbeat-test.yaml`, which gives the
+sidecar a 20 s idle timeout so it always closes before the gateway does. That
+reproduces the dead connection on demand.
+
+What the gateway does, from its debug log: when the sidecar closes, the
+gateway sends the client a TLS close notice (`close_notify`) and then keeps
+the TCP connection open, waiting for the client to close its side. The Java
+clients used here do not act on that notice. The client's next data is
+accepted, and the one after that fails with a broken pipe on the gateway's
+dead connection to the sidecar; only then does the gateway close the client.
+
+| Client | When it learned the broker side was gone |
+|---|---|
+| Core, heartbeats off | never during the test; still unaware when stopped (and up to 1 hour in the overnight run) |
+| Core, default heartbeats, quiet queue | 40 s later, every cycle: on its second ping |
+| Core consumer receiving a message every 10 s | 56 s later |
+| AMQP producer sending every 10 s | 25 s later |
+| Core, heartbeats off, JVM option `-Djdk.tls.acknowledgeCloseNotify=true` | at once (under 0.1 s), every cycle |
+
+So heartbeats do detect it, within about two heartbeat intervals, which for
+the core client's defaults (ping every 30 s, give up after 60 s) is up to a
+minute. During that time the broker has no consumer for that client. Shorter
+`clientFailureCheckPeriod` and `connectionTTL` values should shorten it; that
+was not tested. The JVM option
+removes the wait for Java clients: Java then answers the close notice and the
+gateway finishes closing. Other client libraries were not tested.
+
+A clean broker restart is a different case. With the 20 s timeout removed,
+deleting the broker pod was noticed by every client within 3 s, including the
+one with heartbeats off, and all were reconnected 32 to 35 s after the delete.
+A broker crash (process killed, no clean shutdown) was not tested.
+
+## Protocols
+
+The broker has one listener on 61616 that accepts every protocol, and the
+mesh carries all of them as the same byte stream. Each of these did a real
+send and receive through the full path (route, gateway, sidecar, broker) on
+2026-12-09:
+
+| Protocol | Client used | Result |
+|---|---|---|
+| Core (Artemis native) | `artemis consumer`, running since 2026-12-08 | works |
+| AMQP 1.0 | `artemis producer --protocol amqp`, running since 2026-12-08 | works |
+| OpenWire (ActiveMQ classic) | `tests/OpenWireTest.java`, ActiveMQ 5 client from the broker image | works |
+| STOMP 1.2 | `tests/proto_stomp_mqtt.py`, from a laptop outside the cluster | works |
+| MQTT 3.1.1 | `tests/proto_stomp_mqtt.py`, from a laptop outside the cluster | works |
+| HornetQ (legacy) | none available | not tested |
+
+Not tested: MQTT 5, and STOMP or MQTT over WebSockets.
+
+What every protocol's client has to do is the same: open TLS to port 443 and
+send the broker's host name as SNI. A client that cannot send SNI cannot be
+routed. The old ActiveMQ 5.11 client logs an error on Java 17 while trying to
+set the host name, then sends SNI anyway and connects;
+`--add-opens java.base/sun.security.ssl=ALL-UNNAMED` silences it.
+
+The broker image ships that ActiveMQ client without one small jar it needs
+(JSR-77 statistics interfaces). `tests/j2ee-stubs/` holds stand-ins so the
+test can run; a real OpenWire application brings its own client and does not
+need them.
+
+## Other findings
+
+- **Operator and strict mTLS.** The AMQ operator is not in the mesh. It
+  manages the broker over Jolokia on port 8161, and under mesh-wide STRICT
+  mTLS the sidecar reset those calls (`BrokerPropertiesApplied=Unknown ...
+  connection reset by peer`). Fixed by making port 8161 PERMISSIVE for the
+  broker pod only. The alternative is to give the operator a sidecar.
+- **Neither hop uses the Service's cluster IP.** The router's backend for the
+  Route lists the two gateway pod addresses and connects to them directly.
+  The gateway's proxy likewise connects straight to the broker pod's address.
+  The Services are only how each side finds those pod addresses.
+- **All of one client address's connections land on one gateway pod.** The
+  router balances a passthrough route by source address (`balance source`).
+  Clients behind one address, such as a NAT, share a gateway pod.
+- **Port names matter.** The mesh decides the protocol from the Service port
+  name. The broker has its own Service (`broker-tcp`) with a port named
+  `tcp-all`, so the proxies treat it as a byte stream and do not guess.
+- **Sidecar start and stop order.** The sidecar is injected as a native
+  sidecar (an init container that keeps running), so it is up before the
+  broker starts and still up while the broker shuts down. No extra settings
+  were needed.
+- **The broker listens on the pod's host name, not localhost.** In-pod
+  commands must use `$(hostname -f)`.
+- **Client truststores.** The core client accepted the gateway certificate
+  as a PEM file. The AMQP JMS client did not and needed a PKCS12 truststore.
+- **`oc patch gateway ...` hits the wrong kind** on a cluster that also has
+  the Kubernetes Gateway API. Use `gateways.networking.istio.io`.
+
+## Not tested here
+
+Stated from general Istio behaviour, not measured in this test:
+
+- Load balancing is per connection. With several brokers a client stays on
+  the broker it first reached until it reconnects.
+- Authorization policies for TCP can match only identity, namespace, address
+  and port.
+- A broker cluster (broker-to-broker links through the sidecars).
+- Mesh certificate rotation while connections are open.
+- Service Mesh 2.x. The Gateway, VirtualService, DestinationRule and
+  PeerAuthentication objects are the same; installation and how gateway pods
+  are deployed differ.
+
+## What is deployed
+
+| File | What |
+|---|---|
+| `manifests/01-operators.yaml` | Service Mesh 3 and AMQ Broker operators |
+| `manifests/02-mesh.yaml` | Control plane, CNI, mesh-wide STRICT mTLS. The mesh only sees namespaces labelled `istio-discovery=enabled` |
+| `manifests/03-broker.yaml` | One broker with a sidecar (namespace `amq-mesh`) and the `broker-tcp` Service |
+| `manifests/04-broker-mesh-policy.yaml` | The 8161 exception and the DestinationRule |
+| `manifests/05-gateway.yaml` | Gateway pods, Service, passthrough Route, Gateway, VirtualService (gateway in namespace `mesh-ingress`) |
+| `manifests/06-clients.yaml` | A core consumer and an AMQP producer outside the mesh (namespace `amq-client`) |
+| `manifests/07-silent-client.yaml` | The idle-test consumer |
+| `manifests/08-heartbeat-test.yaml` | Test only, not left deployed: a 20 s sidecar idle timeout and two extra clients, for "When the broker side closes first" |
+| `manifests/gateway-cert.pem` | Not included. Your gateway's certificate goes here; the commands below create it |
+| `check.sh` | Prints every connect and disconnect the test clients logged |
+| `tests/proto_stomp_mqtt.py` | STOMP and MQTT round trips through the gateway, no client library needed |
+| `tests/OpenWireTest.java`, `tests/run_openwire.sh` | OpenWire round trip, compiled and run inside a client pod |
+
+Applied by hand with `oc apply`, as cluster admin.
+
+### Things that are not in a file
+
+No password or private key is in this repo.
+
+- **Broker credentials** are generated by the operator into the Secret
+  `broker-credentials-secret` (`amq-mesh`). The clients use a copy of the two
+  client keys in the Secret `broker-credentials` (`amq-client`).
+- **Gateway certificate**: a self-signed pair made with `openssl`, stored as
+  the Secret `amq-gateway-tls` (`mesh-ingress`). The private key was deleted
+  after the Secret was created.
+- **ConfigMap `gateway-cert`** (`amq-client`) holds `gateway-cert.pem` for
+  the clients to trust.
+
+To rebuild from scratch: apply `01` and wait for both operators, apply `02`,
+`03`, `04`, `05`, create the three objects above, then apply `06` and `07`.
+
+Commands of this form create the three objects (replace the host name with
+the one in your Route and Gateway):
+
+    openssl req -x509 -newkey rsa:2048 -nodes -days 365 \
+      -keyout gateway.key -out manifests/gateway-cert.pem \
+      -subj "/CN=amq.apps.example.com" \
+      -addext "subjectAltName=DNS:amq.apps.example.com"
+    oc create secret tls amq-gateway-tls -n mesh-ingress \
+      --cert=manifests/gateway-cert.pem --key=gateway.key
+    rm gateway.key
+    oc create configmap gateway-cert -n amq-client \
+      --from-file=gateway-cert.pem=manifests/gateway-cert.pem
+    oc extract secret/broker-credentials-secret -n amq-mesh \
+      --keys=AMQ_USER,AMQ_PASSWORD --to=creds
+    oc create secret generic broker-credentials -n amq-client --from-file=creds
+    rm -r creds
+
+## Diagrams
+
+The pictures are generated, so they can be reviewed as a diff and redrawn
+when the setup changes:
+
+    cd docs/diagrams && for g in gen_*.py; do python3 "$g"; done
+
+They are PNG so they display anywhere. `rsvg-convert` does the rendering.
+
+## Remove everything
+
+    oc delete -f manifests/07-silent-client.yaml -f manifests/06-clients.yaml -f manifests/05-gateway.yaml -f manifests/04-broker-mesh-policy.yaml -f manifests/03-broker.yaml
+    oc delete pvc --all -n amq-mesh
+    oc delete -f manifests/02-mesh.yaml
+    oc delete sub servicemeshoperator3 -n openshift-operators
+    oc delete csv -n openshift-operators -l operators.coreos.com/servicemeshoperator3.openshift-operators
+    oc delete ns amq-mesh amq-client mesh-ingress istio-system istio-cni

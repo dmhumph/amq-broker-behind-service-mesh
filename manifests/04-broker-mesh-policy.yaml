@@ -1,0 +1,41 @@
+# FINDING 1: the AMQ operator is not in the mesh, and it manages the broker by
+# calling its management API (Jolokia) on 8161. Under mesh-wide STRICT mTLS
+# the sidecar resets those calls and the broker CR reports
+#   BrokerPropertiesApplied=Unknown ... connection reset by peer
+# Messaging stays STRICT; only the management port accepts plain connections.
+# (The other way out is to give the operator pod a sidecar as well.)
+apiVersion: security.istio.io/v1
+kind: PeerAuthentication
+metadata:
+  name: broker
+  namespace: amq-mesh
+spec:
+  selector:
+    matchLabels:
+      ActiveMQArtemis: broker
+  mtls:
+    mode: STRICT
+  portLevelMtls:
+    8161:
+      mode: PERMISSIVE
+---
+# How callers inside the mesh (the gateway included) talk to the broker.
+apiVersion: networking.istio.io/v1
+kind: DestinationRule
+metadata:
+  name: broker-tcp
+  namespace: amq-mesh
+spec:
+  host: broker-tcp.amq-mesh.svc.cluster.local
+  trafficPolicy:
+    tls:
+      mode: ISTIO_MUTUAL
+    connectionPool:
+      tcp:
+        connectTimeout: 10s
+        # Kernel-level keepalives between gateway and sidecar, so a dead peer
+        # is noticed. These do NOT count as activity for the idle timeout.
+        tcpKeepalive:
+          time: 60s
+          interval: 20s
+          probes: 3

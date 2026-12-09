@@ -1,0 +1,55 @@
+# One AMQ Broker (Artemis) with a mesh sidecar.
+#
+# No adminUser/adminPassword here on purpose: the operator generates them into
+# the Secret broker-credentials-secret, so no password sits in this file.
+apiVersion: broker.amq.io/v1beta1
+kind: ActiveMQArtemis
+metadata:
+  name: broker
+  namespace: amq-mesh
+spec:
+  deploymentPlan:
+    size: 1
+    requireLogin: true
+    persistenceEnabled: true
+    journalType: nio
+    messageMigration: false
+    storage:
+      size: 2Gi
+    # This label is what puts the broker pod in the mesh. The namespace is not
+    # labelled for injection, so the operator pod stays outside.
+    labels:
+      sidecar.istio.io/inject: "true"
+    resources:
+      requests:
+        cpu: 250m
+        memory: 1Gi
+      limits:
+        memory: 2Gi
+  # One plaintext acceptor that speaks every protocol (CORE, AMQP, MQTT,
+  # STOMP, OpenWire). Plaintext is right inside the pod: the sidecar carries
+  # the encryption, the broker only ever sees a local connection.
+  acceptors:
+    - name: all
+      port: 61616
+      protocols: all
+      expose: false
+  console:
+    expose: false
+---
+# Our own Service in front of the broker, rather than the operator's, because
+# the mesh picks the protocol from the port NAME. "tcp-" tells the proxies to
+# treat this as an opaque byte stream and not to guess.
+apiVersion: v1
+kind: Service
+metadata:
+  name: broker-tcp
+  namespace: amq-mesh
+spec:
+  selector:
+    ActiveMQArtemis: broker
+  ports:
+    - name: tcp-all
+      port: 61616
+      targetPort: 61616
+      appProtocol: tcp
