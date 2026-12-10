@@ -33,10 +33,13 @@ It works, with the same objects an HTTP app uses. Seven things are different:
    took 50 to 120 s, with the broker itself back in about 20 s. Capping the
    gateway at TLS 1.2, or passing TLS through to the broker, brings it under
    a second with no client change. See "Making the gateway hang up".
-6. **Two brokers work, with two additions.** The brokers cluster through
+6. **Two brokers work, with three additions.** The brokers cluster through
    their sidecars on mesh mTLS and a crash then costs a client about 2.5 s.
-   Core clients need `useTopologyForLoadBalancing=false`, and the brokers'
-   failure-detection port needs a Service of its own. See "Two brokers".
+   Core clients need `useTopologyForLoadBalancing=false`. The brokers'
+   failure-detection port needs a Service of its own, and the broker
+   sidecars' one-hour idle timer has to be turned off or that connection is
+   gone after an hour. Red Hat's documents do not mention the idle-timer
+   setting. See "Two brokers".
 7. **A crash loses no confirmed message, but it can deliver one twice and
    out of order.** In eight crashes with messages flowing, none of 15,616
    confirmed messages was lost and three arrived twice, unmarked. A core
@@ -293,6 +296,7 @@ AMQ Broker 7.14 documentation on 2026-12-09.
 | Clustered brokers (`deploymentPlan.size` above 1) | documented (AMQ Broker 7.14 deployment guide, "Deploy clustered brokers") |
 | `useTopologyForLoadBalancing=false` on core clients | Red Hat's documented setting for clients outside the cluster (same guide, "Unsupported features") |
 | The extra Service for port 7900 | an ordinary Kubernetes Service, no mesh exception; the AMQ documentation does not mention it |
+| `ISTIO_META_IDLE_TIMEOUT` in the broker pods' `proxy.istio.io/config` annotation | the annotation is the per-pod form of ProxyConfig (GA); the key is an Istio setting that no Red Hat document found mentions. **Ask Red Hat** |
 | `jdk.tls.acknowledgeCloseNotify` (client-side alternative) | documented JDK property since JDK 11 |
 | `reconnectAttempts`, `retryInterval`, `callTimeout` on the core client URL; `failover:` addresses for the AMQP client | documented client options (AMQ Core Protocol JMS and Qpid JMS client guides); not re-checked page by page |
 | EnvoyFilter | **not supported** ("Developer Preview"; "not supported, except where explicitly documented") |
@@ -391,15 +395,19 @@ point the cluster is back in the "without the Service" column. Both runs in
 the "with the Service" column were made within minutes of the connection
 being opened.
 
-The fix under test turns that idle timer off on the broker sidecars, with a
+The fix turns that idle timer off on the broker sidecars, with a
 pod annotation set through the broker resource (`manifests/03-broker.yaml`):
 
     proxy.istio.io/config: '{"proxyMetadata":{"ISTIO_META_IDLE_TIMEOUT":"0s"}}'
 
 - **Confirmed in the sidecar's configuration:** every TCP proxy in the broker
   sidecars, inbound and outbound, now has an idle timeout of 0 s (off).
-- **Whether the connection then outlives the hour:** being checked as this is written; the
-  brokers have to be left alone for over an hour first.
+- **The connection now outlives the hour:** with both brokers left alone, the
+  connection opened at 16:45:53 UTC was still open at 17:53, 67 minutes
+  later, and neither sidecar had logged it closing. The lead broker was then
+  crashed: one restart, no liveness kill, serving again after 7.8 s, cluster
+  link back after 15.4 s. That is the "with the Service" result, this time on
+  a connection older than the idle timer. One run.
 - **Side effect:** the broker's sidecar no longer closes an idle client
   connection after an hour either. The gateway and the router still do.
 - **Support:** the annotation is the per-pod form of ProxyConfig, which is GA.
