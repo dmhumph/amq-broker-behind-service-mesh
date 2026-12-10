@@ -1,0 +1,28 @@
+# TEST ONLY: a pod to run tests/FlightTest.java from (messages in flight during
+# a broker crash). Outside the mesh, same way in as the other clients. It only
+# sleeps; the test copies its program in and starts it. Remove after testing.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: flight-client
+  namespace: amq-client
+spec:
+  replicas: 1
+  selector: {matchLabels: {app: flight-client}}
+  template:
+    metadata: {labels: {app: flight-client}}
+    spec:
+      containers:
+        - name: client
+          image: registry.redhat.io/amq7/amq-broker-rhel9@sha256:4899f58fa1026c258fccb0f23cbc9d8394cae46f309848726ee314190de16257
+          envFrom: [{secretRef: {name: broker-credentials}}]
+          command: ["/bin/bash", "-c"]
+          args:
+            - |
+              # The AMQP JMS client cannot read a PEM file (see 06-clients.yaml).
+              keytool -importcert -noprompt -alias gateway -file /certs/gateway-cert.pem -keystore /tmp/trust.p12 -storetype PKCS12 -storepass changeit >/dev/null 2>&1
+              mkdir -p /tmp/flight/classes
+              exec sleep infinity
+          volumeMounts: [{name: certs, mountPath: /certs}, {name: certs-pt, mountPath: /certs-pt}]
+          resources: {requests: {cpu: 100m, memory: 384Mi}, limits: {memory: 1Gi}}
+      volumes: [{name: certs, configMap: {name: gateway-cert}}, {name: certs-pt, configMap: {name: broker-cert}}]

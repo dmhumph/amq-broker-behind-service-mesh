@@ -23,6 +23,12 @@ spec:
     # labelled for injection, so the operator pod stays outside.
     labels:
       sidecar.istio.io/inject: "true"
+    # Turns off the sidecar's one-hour idle timer for this pod. Without it the
+    # brokers' failure-detection connection (port 7900, see 11-two-brokers.yaml)
+    # is closed after an hour and never reopened. An Istio setting that Red Hat's
+    # documentation does not mention: see README, "Two brokers".
+    annotations:
+      proxy.istio.io/config: '{"proxyMetadata":{"ISTIO_META_IDLE_TIMEOUT":"0s"}}'
     resources:
       requests:
         cpu: 250m

@@ -12,7 +12,7 @@ Built and measured 2026-12-08 with OpenShift 4.22, Service Mesh 3.5.1
 
 ## The short answer
 
-It works, with the same objects an HTTP app uses. Six things are different:
+It works, with the same objects an HTTP app uses. Seven things are different:
 
 1. **Disconnects become visible.** Restarting a gateway pod, or editing the
    broker's own Gateway entry or VirtualService route, closes every open
@@ -37,6 +37,11 @@ It works, with the same objects an HTTP app uses. Six things are different:
    their sidecars on mesh mTLS and a crash then costs a client about 2.5 s.
    Core clients need `useTopologyForLoadBalancing=false`, and the brokers'
    failure-detection port needs a Service of its own. See "Two brokers".
+7. **A crash loses no confirmed message, but it can deliver one twice and
+   out of order.** In eight crashes with messages flowing, none of 15,616
+   confirmed messages was lost and three arrived twice, unmarked. A core
+   client that reconnects through its library can also stall for 30 s. See
+   "Messages in flight during a crash".
 
 ## How one connection travels
 
@@ -79,6 +84,9 @@ Neither the gateway nor the sidecar sets an idle timeout for the broker's TCP
 route, which leaves Envoy's default of 1 hour. The OpenShift router's tunnel
 timeout is also 1 hour. Normal clients send heartbeats (the core client pings
 every 30 s, AMQP exchanges empty frames), so they never go idle.
+
+(Since 2026-12-10 the broker's sidecar has its idle timer turned off, see
+"Two brokers". Everything in this section was measured before that.)
 
 `manifests/07-silent-client.yaml` runs a consumer with heartbeats switched
 off to measure what happens to a truly silent connection.
@@ -286,6 +294,7 @@ AMQ Broker 7.14 documentation on 2026-12-09.
 | `useTopologyForLoadBalancing=false` on core clients | Red Hat's documented setting for clients outside the cluster (same guide, "Unsupported features") |
 | The extra Service for port 7900 | an ordinary Kubernetes Service, no mesh exception; the AMQ documentation does not mention it |
 | `jdk.tls.acknowledgeCloseNotify` (client-side alternative) | documented JDK property since JDK 11 |
+| `reconnectAttempts`, `retryInterval`, `callTimeout` on the core client URL; `failover:` addresses for the AMQP client | documented client options (AMQ Core Protocol JMS and Qpid JMS client guides); not re-checked page by page |
 | EnvoyFilter | **not supported** ("Developer Preview"; "not supported, except where explicitly documented") |
 | ProxyConfig `runtimeValues` | ProxyConfig is GA, but upstream Istio calls this field unsupported, and no flag exists for this anyway |
 
@@ -374,6 +383,33 @@ The sidecars also refuse about 20 connections a minute per broker on ports
 7801 to 7810. That is JGroups probing a port range where nothing listens.
 It is noise, not a fault.
 
+**Correction, 2026-12-10: the Service alone holds for one hour.** The
+failure-detection connection carries no traffic, so the sidecars' one-hour
+idle timer closed it (3,600,076 ms in both sidecars' logs) and the brokers
+did not open it again. Seventeen hours later it was still gone. From that
+point the cluster is back in the "without the Service" column. Both runs in
+the "with the Service" column were made within minutes of the connection
+being opened.
+
+The fix under test turns that idle timer off on the broker sidecars, with a
+pod annotation set through the broker resource (`manifests/03-broker.yaml`):
+
+    proxy.istio.io/config: '{"proxyMetadata":{"ISTIO_META_IDLE_TIMEOUT":"0s"}}'
+
+- **Confirmed in the sidecar's configuration:** every TCP proxy in the broker
+  sidecars, inbound and outbound, now has an idle timeout of 0 s (off).
+- **Whether the connection then outlives the hour:** being checked as this is written; the
+  brokers have to be left alone for over an hour first.
+- **Side effect:** the broker's sidecar no longer closes an idle client
+  connection after an hour either. The gateway and the router still do.
+- **Support:** the annotation is the per-pod form of ProxyConfig, which is GA.
+  The key itself is an Istio setting and no Red Hat document was found that
+  mentions it. Ask Red Hat before relying on it.
+- **Not tested as an alternative:** a longer start-up allowance for the
+  broker (`startupProbe` or `livenessProbe` in the broker resource), so that
+  a 21 s wait to rejoin does not get it killed. That would leave a crash of
+  the lead broker at about 30 s instead of 9 s.
+
 **3. Connections do not move back, and messages on a crashed broker wait.**
 
 - After a crash every client sat on the surviving broker and stayed there
@@ -391,7 +427,101 @@ It is noise, not a fault.
 - Both broker pods run on the same node here. A real setup spreads them
   (the broker's `affinity` settings); the loss of a node was not tested.
 - Going from two brokers back to one (message migration).
-- Messages in flight during a crash, and what a reconnecting client sees.
+
+## Messages in flight during a crash
+
+Measured 2026-12-10 with two brokers and both gateway fixes in place.
+`tests/FlightTest.java` sends persistent messages numbered 0, 1, 2, ... at 20
+a second through the gateway, and a second process receives them. The
+producer waits for the broker's confirmation of every message and repeats a
+failed send with the same number. The consumer acknowledges automatically.
+About 20 s into each run one broker's process is killed. A run is about
+1,950 messages over 100 s.
+
+| Client | Reconnect done by | On the crashed broker | Confirmed | Lost | Duplicates | Out of order | Longest pause, send / receive |
+|---|---|---|---|---|---|---|---|
+| core | library | producer and consumer | 1,977 | 0 | 0 | 0 | 0.5 / 0.5 s |
+| core | library | producer | 1,949 | 0 | 0 | 0 | 1.7 / 1.6 s |
+| core | library | consumer | 1,963 | 0 | 1 | 209 | 0.5 / 30.9 s |
+| AMQP | library | producer and consumer | 1,954 | 0 | 0 | 0 | 1.1 / 1.1 s |
+| AMQP | library | producer | 1,962 | 0 | 0 | 0 | 1.0 / 1.0 s |
+| AMQP | library | consumer | 1,966 | 0 | 1 | 29 | 0.5 / 1.6 s |
+| core | application | producer and consumer | 1,948 | 0 | 0 | 0 | 1.2 / 1.2 s |
+| AMQP | application | producer and consumer | 1,897 | 0 | 1 | 0 | 0.9 / 0.9 s |
+
+"Library" is the client's own reconnect: `reconnectAttempts=-1` on the core
+URL, a `failover:` address for AMQP. "Application" means the program drops
+the connection on any error and opens a new one.
+
+- **Nothing confirmed was lost:** 15,616 messages over eight crashes.
+- **Duplicates happen, and they are not marked.** Three in eight runs, none
+  with `JMSRedelivered` set. Two kinds were seen:
+  - Consumer side (two runs): the message being acknowledged as the broker
+    died came again once that broker was back.
+  - Producer side (one run): a send was in progress at the kill and failed.
+    The program repeated it, and the repeat went to the other broker. The
+    crashed broker had already stored the first copy, which arrived 8.9 s
+    later when it was back.
+
+  A consumer must cope with seeing a message twice. The broker's duplicate
+  detection was not tested; note that the repeat lands on a different broker.
+- **A send in progress at the kill fails in the program** with the core
+  client (three of three runs with the producer on the crashed broker), and
+  the program has to repeat it. With the AMQP `failover:` address the library
+  dealt with it and the program saw no error (two runs).
+- **Order is lost when only the consumer was on the crashed broker.**
+  Messages sent before the consumer was back on the surviving broker were
+  routed toward the crashed one. They arrived after the link between the
+  brokers returned: 29 messages, up to 15.4 s late (AMQP run). In the core
+  run it was 577 messages, up to 30.9 s late, because of the stall below.
+
+### The first second after a crash
+
+For about a second after a crash the gateway still sends new connections to
+the crashed broker. Its sidecar is alive and accepts them, and the news that
+the broker behind it is gone takes that long to reach the gateway. Those
+connections are closed at once, empty: 8 or 9 per crash in four runs, between
+0.09 and 1.37 s after the kill. The gateway prefers the broker with the
+fewest connections, which is the crashed one, so reconnecting clients are
+sent there first.
+
+What a reconnecting client makes of that, measured with
+`tests/ReconnectTest.java` (24 connections per crash, each checked four times
+a second; an immediate reconnect reads as about 2 s):
+
+| Client, library reconnect | Connections that had to reconnect | Unusable for |
+|---|---|---|
+| core, defaults | 10 | 3 for 2.5 s, 7 for 31.6 to 32.7 s |
+| core, `retryInterval=2000` | 3 | all 3 for 32.6 s |
+| core, `callTimeout=5000` | 5 | 2 for 2.5 s, 3 for 6.2 to 6.3 s |
+| core, through the passthrough listener (option B) | 6 | 1.7 to 2.5 s |
+| AMQP, `failover:` address | 4 | 1.5 to 2.1 s |
+
+- **The core client can stall for its call timeout, 30 s by default.** The
+  gateway terminates TLS, so the client's TLS handshake succeeds before the
+  gateway finds the broker dead. The client then treats the connection as
+  good, sends its first request and waits for an answer that never comes.
+  When the gateway closed during the handshake instead, the client retried
+  at once (the 2.5 s cases). The part inside the client is inferred from its
+  behaviour, not confirmed in its code.
+- **A longer retry interval does not help.** The first retry is immediate.
+- **A shorter call timeout bounds the stall** to that time. It also makes
+  every other blocking call, such as a slow confirmed send, fail after that
+  time.
+- **Through the passthrough listener there was no stall** (6 of 6). There the
+  handshake is with the broker itself, so it fails when the broker is dead
+  and the client retries.
+- **The AMQP client retried every time** and was back in about 2 s. In an
+  earlier run of the same test that recorded only the library's own events,
+  four more AMQP connections were restored 0.4 to 1.1 s after the kill.
+- **A program that opens a new connection itself** got an immediate error
+  (`Cannot connect to server(s)`) and was back in 1.2 s (one run).
+- The test clients in "Two brokers" always reached the surviving broker at
+  the first attempt because they wait 2 s before reconnecting, by which time
+  the gateway no longer lists the crashed broker.
+
+No mesh setting was found or tested that stops the gateway sending to the
+crashed broker during that second.
 
 ## Protocols
 
@@ -477,12 +607,15 @@ Stated from general Istio behaviour, not measured in this test:
 | `manifests/09-heartbeat-settings.yaml` | Test only, not left deployed: four core consumers with different heartbeat settings |
 | `manifests/10-passthrough.yaml` | The passthrough way in (option B): Service, DestinationRule, Gateway, VirtualService, Route and a test client |
 | `manifests/11-two-brokers.yaml` | The Service that names the brokers' failure-detection port 7900 |
+| `manifests/12-flight-test.yaml` | Test only, not left deployed: the pod the in-flight tests run from |
 | `manifests/broker-cert.pem` | Not included. The broker's certificate for the passthrough listener goes here |
 | `manifests/gateway-cert.pem` | Not included. Your gateway's certificate goes here; the commands below create it |
 | `check.sh` | Prints every connect and disconnect the test clients logged |
 | `tests/proto_stomp_mqtt.py` | STOMP and MQTT round trips through the gateway, no client library needed |
 | `tests/OpenWireTest.java`, `tests/run_openwire.sh` | OpenWire round trip, compiled and run inside a client pod |
 | `tests/spread.py` | Opens N connections through the gateway and holds them, to see how they spread over the brokers |
+| `tests/FlightTest.java`, `tests/flight_run.sh`, `tests/flight_report.py` | Numbered messages through the gateway during a crash, and the script that counts lost, duplicated and late ones |
+| `tests/ReconnectTest.java` | Many reconnecting connections at once, to time how long each is unusable after a crash |
 | `tests/TopologyTest.java`, `tests/run_topology.sh` | Several connections from one core connection factory, with and without `useTopologyForLoadBalancing=false` |
 
 Applied by hand with `oc apply`, as cluster admin.
